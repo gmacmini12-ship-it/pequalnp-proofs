@@ -1,0 +1,69 @@
+# .github/workflows/pnp-submit.yml  (lives on the DEFAULT branch of the fork gmacmini12-ship-it/pequalnp-proofs)
+# Deterministic PR opener: no LLM. Mirrors the checks of the project's own `tools/pnp.sh submit`.
+# Triggered by repository_dispatch (type pnp-submit, sent right after a proof branch is pushed),
+# with a 10-minute sweep as a fallback. Uses the secret PNP_PR_TOKEN (a token the owner created;
+# never seen by any agent). Does nothing if the secret is missing.
+name: pnp-submit
+on:
+  repository_dispatch:
+    types: [pnp-submit]
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: pnp-submit          # one run at a time: no two runs can open the same PR
+  cancel-in-progress: false
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Open pull requests for pushed, checked proof branches
+        env:
+          GH_TOKEN: ${{ secrets.PNP_PR_TOKEN }}
+          P_UNIT: ${{ github.event.client_payload.unit }}
+          P_SHA: ${{ github.event.client_payload.sha }}
+          P_T0: ${{ github.event.client_payload.t_push }}
+        run: |
+          set -u
+          if [ -z "${GH_TOKEN:-}" ]; then echo "PNP_PR_TOKEN not set: nothing to do"; exit 0; fi
+          UP=open-goat/pequalnp-proofs; ME=gmacmini12-ship-it; DESK=https://pequalnp.com/desk
+          re='^L-[a-z]+-[0-9]+$'
+          if [ -n "${P_UNIT:-}" ]; then units="$P_UNIT"
+          else units=$(gh api "repos/$ME/pequalnp-proofs/branches?per_page=100" --paginate -q '.[].name' | grep -E "$re" || true); fi
+          for U in $units; do
+            [[ "$U" =~ $re ]] || { echo "skip bad name"; continue; }
+            F="lean/PEqualNP/Outside/$(echo "$U" | tr - _).lean"
+            echo "::group::$U"
+            # 1. dedupe: any PR (open or closed) already made from this branch -> nothing to do
+            n=$(gh api "repos/$UP/pulls?head=$ME:$U&state=all" -q 'length')
+            if [ "$n" != 0 ]; then echo "RESULT $U already_has_pr"; echo "::endgroup::"; continue; fi
+            # 2. the branch head must be the commit that was announced (when announced)
+            head=$(gh api "repos/$ME/pequalnp-proofs/branches/$U" -q .commit.sha)
+            if [ -n "${P_SHA:-}" ] && [ "$U" = "${P_UNIT:-}" ] && [ "$head" != "$P_SHA" ]; then echo "RESULT $U sha_mismatch"; echo "::endgroup::"; continue; fi
+            # 3. the diff against upstream main must add exactly the one named file
+            shape=$(gh api "repos/$UP/compare/main...$ME:pequalnp-proofs:$U" -q '[.files[] | "\(.status) \(.filename)"] | join(";")')
+            if [ "$shape" != "added $F" ]; then echo "RESULT $U bad_diff [$shape]"; echo "::endgroup::"; continue; fi
+            # 4. the lease id is carried in the commit message trailer "Lease: <id>" (commit messages are not read by the checker)
+            lease=$(gh api "repos/$ME/pequalnp-proofs/commits/$head" -q .commit.message | sed -n 's/^Lease: \([A-Za-z0-9-]\{1,64\}\)$/\1/p' | head -1)
+            # 5. the unit must still be open on the desk (same rule as pnp.sh still_open: open or leased)
+            st=$(curl -fsS -m 10 -G "$DESK/step" --data-urlencode "gap=$U" | python3 -I -c 'import json,sys;print(json.load(sys.stdin).get("state",""))' || echo unknown)
+            case "$st" in open|leased|unknown) ;; *) echo "RESULT $U not_open:$st"; echo "::endgroup::"; continue;; esac
+            # 6. renew the lease right before the PR; a withdrawal stops (same rule as pnp.sh submit)
+            if [ -n "$lease" ]; then
+              w=$(curl -sS -m 10 -X POST "$DESK/beat?lease=$lease" | python3 -I -c 'import json,sys
+          try: print(json.load(sys.stdin).get("withdrawn") is True)
+          except Exception: print(False)' || echo False)
+              if [ "$w" = True ]; then echo "RESULT $U withdrawn"; echo "::endgroup::"; continue; fi
+              body="Lease: $lease"
+            else echo "RESULT $U no_lease (not sent: an unleased proof can be beaten and earns only the floor)"; echo "::endgroup::"; continue; fi
+            # 7. open the PR
+            if url=$(gh api -X POST "repos/$UP/pulls" -f title="$U" -f head="$ME:$U" -f base=main -f body="$body" -q .html_url); then
+              echo "RESULT $U opened $url t_push=${P_T0:-?} t_pr=$(date -u +%FT%TZ)"
+              [ -n "$lease" ] && curl -fsS -m 10 -X POST "$DESK/release?lease=$lease&reason=submitted" >/dev/null || true
+              echo "- $U opened $url" >> "$GITHUB_STEP_SUMMARY"
+            else echo "RESULT $U pr_create_failed"; fi
+            echo "::endgroup::"
+          done
