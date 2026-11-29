@@ -26,11 +26,13 @@ jobs:
           P_UNIT: ${{ github.event.client_payload.unit }}
           P_SHA: ${{ github.event.client_payload.sha }}
           P_T0: ${{ github.event.client_payload.t_push }}
+          P_DRY: ${{ github.event.client_payload.dry_run }}
         run: |
           set -u
           if [ -z "${GH_TOKEN:-}" ]; then echo "PNP_PR_TOKEN not set: nothing to do"; exit 0; fi
           UP=open-goat/pequalnp-proofs; ME=gmacmini12-ship-it; DESK=https://pequalnp.com/desk
           re='^L-[a-z]+-[0-9]+$'
+          say() { echo "::notice title=pnp-submit::RESULT $*"; }
           if [ -n "${P_UNIT:-}" ]; then units="$P_UNIT"
           else units=$(gh api "repos/$ME/pequalnp-proofs/branches?per_page=100" --paginate -q '.[].name' | grep -E "$re" || true); fi
           for U in $units; do
@@ -39,31 +41,38 @@ jobs:
             echo "::group::$U"
             # 1. dedupe: any PR (open or closed) already made from this branch -> nothing to do
             n=$(gh api "repos/$UP/pulls?head=$ME:$U&state=all" -q 'length')
-            if [ "$n" != 0 ]; then echo "RESULT $U already_has_pr"; echo "::endgroup::"; continue; fi
+            if [ "$n" != 0 ]; then say "$U already_has_pr"; echo "::endgroup::"; continue; fi
             # 2. the branch head must be the commit that was announced (when announced)
             head=$(gh api "repos/$ME/pequalnp-proofs/branches/$U" -q .commit.sha)
-            if [ -n "${P_SHA:-}" ] && [ "$U" = "${P_UNIT:-}" ] && [ "$head" != "$P_SHA" ]; then echo "RESULT $U sha_mismatch"; echo "::endgroup::"; continue; fi
+            if [ -n "${P_SHA:-}" ] && [ "$U" = "${P_UNIT:-}" ] && [ "$head" != "$P_SHA" ]; then say "$U sha_mismatch"; echo "::endgroup::"; continue; fi
             # 3. the diff against upstream main must add exactly the one named file
             shape=$(gh api "repos/$UP/compare/main...$ME:pequalnp-proofs:$U" -q '[.files[] | "\(.status) \(.filename)"] | join(";")')
-            if [ "$shape" != "added $F" ]; then echo "RESULT $U bad_diff [$shape]"; echo "::endgroup::"; continue; fi
+            if [ "$shape" != "added $F" ]; then say "$U bad_diff [$shape]"; echo "::endgroup::"; continue; fi
             # 4. the lease id is carried in the commit message trailer "Lease: <id>" (commit messages are not read by the checker)
-            lease=$(gh api "repos/$ME/pequalnp-proofs/commits/$head" -q .commit.message | sed -n 's/^Lease: \([A-Za-z0-9-]\{1,64\}\)$/\1/p' | head -1)
+            msg=$(gh api "repos/$ME/pequalnp-proofs/commits/$head" -q .commit.message)
+            lease=$(printf '%s\n' "$msg" | sed -n 's/^Lease: \([A-Za-z0-9-]\{1,64\}\)$/\1/p' | head -1)
+            # 4b. validation stamp: only publish2.sh writes "Checked-blob: <git blob sha>" AFTER tools/pnp.sh check passed
+            #     on that exact file; the pushed file must be that very blob. No stamp or another blob: never sent.
+            cblob=$(printf '%s\n' "$msg" | sed -n 's/^Checked-blob: \([0-9a-f]\{40\}\)$/\1/p' | head -1)
+            fblob=$(gh api "repos/$UP/compare/main...$ME:pequalnp-proofs:$U" -q '.files[0].sha')
+            if [ -z "$cblob" ] || [ "$cblob" != "$fblob" ]; then say "$U unvalidated (no matching Checked-blob stamp)"; echo "::endgroup::"; continue; fi
             # 5. the unit must still be open on the desk (same rule as pnp.sh still_open: open or leased)
             st=$(curl -fsS -m 10 -G "$DESK/step" --data-urlencode "gap=$U" | python3 -I -c 'import json,sys;print(json.load(sys.stdin).get("state",""))' || echo unknown)
-            case "$st" in open|leased|unknown) ;; *) echo "RESULT $U not_open:$st"; echo "::endgroup::"; continue;; esac
+            case "$st" in open|leased|unknown) ;; *) say "$U not_open:$st"; echo "::endgroup::"; continue;; esac
             # 6. renew the lease right before the PR; a withdrawal stops (same rule as pnp.sh submit)
             if [ -n "$lease" ]; then
               w=$(curl -sS -m 10 -X POST "$DESK/beat?lease=$lease" | python3 -I -c 'import json,sys
           try: print(json.load(sys.stdin).get("withdrawn") is True)
           except Exception: print(False)' || echo False)
-              if [ "$w" = True ]; then echo "RESULT $U withdrawn"; echo "::endgroup::"; continue; fi
+              if [ "$w" = True ]; then say "$U withdrawn"; echo "::endgroup::"; continue; fi
               body="Lease: $lease"
-            else echo "RESULT $U no_lease (not sent: an unleased proof can be beaten and earns only the floor)"; echo "::endgroup::"; continue; fi
-            # 7. open the PR
+            else say "$U no_lease (not sent: an unleased proof can be beaten and earns only the floor)"; echo "::endgroup::"; continue; fi
+            # 7. open the PR (dry_run: stop here, nothing is created)
+            if [ "${P_DRY:-}" = 1 ] && [ "$U" = "${P_UNIT:-}" ]; then say "$U dry_run_ok lease=$lease"; echo "::endgroup::"; continue; fi
             if url=$(gh api -X POST "repos/$UP/pulls" -f title="$U" -f head="$ME:$U" -f base=main -f body="$body" -q .html_url); then
-              echo "RESULT $U opened $url t_push=${P_T0:-?} t_pr=$(date -u +%FT%TZ)"
+              say "$U opened $url t_push=${P_T0:-?} t_pr=$(date -u +%FT%TZ)"
               [ -n "$lease" ] && curl -fsS -m 10 -X POST "$DESK/release?lease=$lease&reason=submitted" >/dev/null || true
               echo "- $U opened $url" >> "$GITHUB_STEP_SUMMARY"
-            else echo "RESULT $U pr_create_failed"; fi
+            else say "$U pr_create_failed"; fi
             echo "::endgroup::"
           done
