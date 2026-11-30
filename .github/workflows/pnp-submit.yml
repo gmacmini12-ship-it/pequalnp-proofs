@@ -40,7 +40,7 @@ jobs:
             F="lean/PEqualNP/Outside/$(echo "$U" | tr - _).lean"
             echo "::group::$U"
             # 1. dedupe: any PR (open or closed) already made from this branch -> nothing to do
-            n=$(gh api "repos/$UP/pulls?head=$ME:$U&state=all" -q 'length')
+            n=$(gh api "repos/$UP/pulls?head=$ME:$U&state=all" -q 'length') || { say "$U api_error (retry at next sweep)"; echo "::endgroup::"; continue; }
             if [ "$n" != 0 ]; then say "$U already_has_pr"; echo "::endgroup::"; continue; fi
             # 2. the branch head must be the commit that was announced (when announced)
             head=$(gh api "repos/$ME/pequalnp-proofs/branches/$U" -q .commit.sha)
